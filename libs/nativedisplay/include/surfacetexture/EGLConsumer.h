@@ -171,7 +171,8 @@ protected:
          * createIfNeeded creates an EGLImage if required (we haven't created
          * one yet, or the EGLDisplay or crop-rect has changed).
          */
-        status_t createIfNeeded(EGLDisplay display, bool forceCreate = false);
+        status_t createIfNeeded(EGLDisplay display, int32_t yuvCropWidth = 0,
+                                bool forceCreate = false);
 
         /**
          * This calls glEGLImageTargetTexture2DOES to bind the image to the
@@ -190,7 +191,8 @@ protected:
         virtual ~EglImage();
 
         // createImage creates a new EGLImage from a GraphicBuffer.
-        EGLImageKHR createImage(EGLDisplay dpy, const sp<GraphicBuffer>& graphicBuffer);
+        EGLImageKHR createImage(EGLDisplay dpy, const sp<GraphicBuffer>& graphicBuffer,
+                                int32_t yuvCropWidth);
 
         // Disallow copying
         EglImage(const EglImage& rhs);
