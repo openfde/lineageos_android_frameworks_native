@@ -36,6 +36,13 @@
 #define PROT_CONTENT_EXT_STR "EGL_EXT_protected_content"
 #define EGL_PROTECTED_CONTENT_EXT 0x32C0
 
+// Private attribute understood by the EGL proxy in fde-hybris
+// (egl/egl-image.cpp): the producer's crop width. It lets the proxy import a
+// row-padded YUV dma-buf at the picture's real width instead of the allocation
+// width. The proxy strips the attribute before calling the vendor driver, so it
+// must only be used when the proxy is in the path (mUseEglProxy).
+#define EGL_YUV_CROP_WIDTH_OPENFDE 0x3FDE
+
 namespace android {
 
 // Macros for including the SurfaceTexture name in log messages
@@ -251,7 +258,13 @@ status_t EGLConsumer::updateAndReleaseLocked(const BufferItem& item, PendingRele
     // ConsumerBase.
     // We may have to do this even when item.mGraphicBuffer == NULL (which
     // means the buffer was previously acquired).
-    err = mEglSlots[slot].mEglImage->createIfNeeded(mEglDisplay);
+    // Import row-padded YUV at the producer crop width so the texture matches
+    // the picture instead of the allocation; see EglImage::createImage().
+    const int32_t yuvCropWidth = (st.mUseEglProxy && !item.mCrop.isEmpty() &&
+                                  item.mCrop.left == 0)
+            ? item.mCrop.width()
+            : 0;
+    err = mEglSlots[slot].mEglImage->createIfNeeded(mEglDisplay, yuvCropWidth);
     if (err != NO_ERROR) {
         EGC_LOGW("updateAndRelease: unable to createImage on display=%p slot=%d", mEglDisplay,
                  slot);
@@ -339,7 +352,11 @@ status_t EGLConsumer::bindTextureImageLocked(SurfaceTexture& st) {
         return NO_INIT;
     }
 
-    status_t err = mCurrentTextureImage->createIfNeeded(mEglDisplay);
+    const int32_t yuvCropWidth = (st.mUseEglProxy && !st.mCurrentCrop.isEmpty() &&
+                                  st.mCurrentCrop.left == 0)
+            ? st.mCurrentCrop.width()
+            : 0;
+    status_t err = mCurrentTextureImage->createIfNeeded(mEglDisplay, yuvCropWidth);
     if (err != NO_ERROR) {
         EGC_LOGW("bindTextureImage: can't create image on display=%p slot=%d", mEglDisplay,
                  st.mCurrentTexture);
@@ -353,7 +370,7 @@ status_t EGLConsumer::bindTextureImageLocked(SurfaceTexture& st) {
     // forcing the creation of a new image.
     if ((error = glGetError()) != GL_NO_ERROR) {
         glBindTexture(st.mTexTarget, st.mTexName);
-        status_t result = mCurrentTextureImage->createIfNeeded(mEglDisplay, true);
+        status_t result = mCurrentTextureImage->createIfNeeded(mEglDisplay, yuvCropWidth, true);
         if (result != NO_ERROR) {
             EGC_LOGW("bindTextureImage: can't create image on display=%p slot=%d", mEglDisplay,
                      st.mCurrentTexture);
@@ -617,7 +634,8 @@ EGLConsumer::EglImage::~EglImage() {
     }
 }
 
-status_t EGLConsumer::EglImage::createIfNeeded(EGLDisplay eglDisplay, bool forceCreation) {
+status_t EGLConsumer::EglImage::createIfNeeded(EGLDisplay eglDisplay, int32_t yuvCropWidth,
+                                               bool forceCreation) {
     // If there's an image and it's no longer valid, destroy it.
     bool haveImage = mEglImage != EGL_NO_IMAGE_KHR;
     bool displayInvalid = mEglDisplay != eglDisplay;
@@ -633,7 +651,7 @@ status_t EGLConsumer::EglImage::createIfNeeded(EGLDisplay eglDisplay, bool force
     // If there's no image, create one.
     if (mEglImage == EGL_NO_IMAGE_KHR) {
         mEglDisplay = eglDisplay;
-        mEglImage = createImage(mEglDisplay, mGraphicBuffer);
+        mEglImage = createImage(mEglDisplay, mGraphicBuffer, yuvCropWidth);
     }
 
     // Fail if we can't create a valid image.
@@ -654,17 +672,24 @@ void EGLConsumer::EglImage::bindToTextureTarget(uint32_t texTarget) {
 }
 
 EGLImageKHR EGLConsumer::EglImage::createImage(EGLDisplay dpy,
-                                               const sp<GraphicBuffer>& graphicBuffer) {
+                                               const sp<GraphicBuffer>& graphicBuffer,
+                                               int32_t cropWidth) {
     EGLClientBuffer cbuf = static_cast<EGLClientBuffer>(graphicBuffer->getNativeBuffer());
     const bool createProtectedImage =
             (graphicBuffer->getUsage() & GRALLOC_USAGE_PROTECTED) && hasEglProtectedContent();
-    EGLint attrs[] = {
-            EGL_IMAGE_PRESERVED_KHR,
-            EGL_TRUE,
-            createProtectedImage ? EGL_PROTECTED_CONTENT_EXT : EGL_NONE,
-            createProtectedImage ? EGL_TRUE : EGL_NONE,
-            EGL_NONE,
-    };
+    EGLint attrs[8] = {};
+    unsigned int n = 0;
+    attrs[n++] = EGL_IMAGE_PRESERVED_KHR;
+    attrs[n++] = EGL_TRUE;
+    if (createProtectedImage) {
+        attrs[n++] = EGL_PROTECTED_CONTENT_EXT;
+        attrs[n++] = EGL_TRUE;
+    }
+    if (cropWidth > 0) {
+        attrs[n++] = EGL_YUV_CROP_WIDTH_OPENFDE;
+        attrs[n++] = cropWidth;
+    }
+    attrs[n] = EGL_NONE;
     eglInitialize(dpy, nullptr, nullptr);
     EGLImageKHR image =
             eglCreateImageKHR(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cbuf, attrs);
